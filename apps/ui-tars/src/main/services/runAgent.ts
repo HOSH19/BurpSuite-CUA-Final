@@ -36,6 +36,16 @@ import { getAuthHeader } from '../remote/auth';
 import { ProxyClient } from '../remote/proxyClient';
 import { UITarsModelConfig } from '@ui-tars/sdk/core';
 
+import { RAGService } from './ragService';
+import {
+  getRAGConfig,
+  isRAGEnabled,
+  isStaticRAGEnabled,
+  isDynamicRAGEnabled,
+} from '../config/rag-config';
+
+let storedRAGContext: string | null = null;
+
 export const runAgent = async (
   setState: (state: AppState) => void,
   getState: () => AppState,
@@ -56,7 +66,76 @@ export const runAgent = async (
     const { status, conversations, ...restUserData } = data;
     logger.info('[onGUIAgentData] status', status, conversations.length);
 
-    // add SoM to conversations
+    if (isRAGEnabled() && isDynamicRAGEnabled() && conversations.length > 0) {
+      try {
+        const ragService = RAGService.getInstance();
+
+        const latestConversation = conversations[conversations.length - 1];
+        if (latestConversation.from === 'gpt' && latestConversation.value) {
+          const conditionalResult =
+            await ragService.shouldUseRAGForModelResponse(
+              latestConversation.value,
+            );
+
+          if (
+            conditionalResult.shouldUseRAG &&
+            conditionalResult.uncertaintyResult
+          ) {
+            logger.info(
+              `RAG: LLM uncertainty detected: ${conditionalResult.uncertaintyResult.details}`,
+            );
+
+            const ragContext = await ragService.getRAGContext(
+              latestConversation.value,
+              'llm_response',
+            );
+
+            if (ragContext) {
+              storedRAGContext = ragContext;
+              logger.info('RAG: Context stored for next iteration');
+
+              if (getRAGConfig().debugMode) {
+                console.log('RAG DEBUG: Context stored for next iteration');
+              }
+            }
+          }
+        }
+
+        if (
+          latestConversation.predictionParsed &&
+          latestConversation.predictionParsed.length > 0
+        ) {
+          const actions = latestConversation.predictionParsed;
+          for (const action of actions) {
+            const isSuccess = status !== StatusEnum.ERROR;
+
+            const actionType = action.action_type;
+            const actionInputs = action.action_inputs || {};
+
+            let target: string | undefined;
+            if (actionInputs && typeof actionInputs === 'object') {
+              target =
+                (actionInputs as any).selector ||
+                (actionInputs as any).elementId ||
+                (actionInputs as any).url ||
+                (actionInputs as any).content;
+            }
+
+            const actionDetails = getActionDetails(actionType, actionInputs);
+
+            ragService.recordAction(
+              actionType,
+              isSuccess,
+              actionDetails,
+              target,
+            );
+          }
+        }
+      } catch (error) {
+        logger.error('RAG: Failed to check LLM response uncertainty:', error);
+      }
+    }
+
     const conversationsWithSoM: ConversationWithSoM[] = await Promise.all(
       conversations.map(async (conv) => {
         const { screenshotContext, predictionParsed } = conv;
@@ -188,11 +267,62 @@ export const runAgent = async (
     modelVersion = await ProxyClient.getRemoteVLMProvider();
   }
 
-  const systemPrompt = getSpByModelVersion(
-    modelVersion,
-    language,
-    operatorType,
-  );
+  let systemPrompt = getSpByModelVersion(modelVersion, language, operatorType);
+
+  if (isRAGEnabled()) {
+    try {
+      const ragService = RAGService.getInstance();
+
+      let ragContext: string | null = null;
+
+      if (storedRAGContext) {
+        ragContext = storedRAGContext;
+        logger.info('RAG: Using stored context from uncertainty detection');
+
+        if (getRAGConfig().debugMode) {
+          console.log(
+            'RAG DEBUG: Using stored context from uncertainty detection',
+          );
+        }
+      } else if (isStaticRAGEnabled()) {
+        ragContext = await ragService.getRAGContext(instructions, 'user_input');
+      } else {
+        if (getRAGConfig().debugMode) {
+          console.log(
+            'RAG DEBUG: Dynamic RAG - no initial context, will query on uncertainty',
+          );
+        }
+      }
+
+      if (ragContext) {
+        systemPrompt = `${systemPrompt}
+
+${ragContext}
+
+Use the provided context to enhance your responses with relevant knowledge from the database.`;
+
+        logger.info('RAG: Context injected into system prompt');
+
+        if (getRAGConfig().debugMode) {
+          console.log('RAG DEBUG: Context injected successfully');
+        }
+
+        storedRAGContext = null;
+      } else {
+        if (getRAGConfig().debugMode) {
+          console.log(
+            'RAG DEBUG: No relevant context found or RAG not triggered',
+          );
+        }
+      }
+    } catch (error) {
+      logger.error('RAG: Failed to get context:', error);
+
+      if (getRAGConfig().debugMode) {
+        console.log('RAG DEBUG: Error getting context:', error);
+      }
+    }
+  }
 
   const guiAgent = new GUIAgent({
     model: modelConfig,
@@ -254,3 +384,22 @@ export const runAgent = async (
 
   afterAgentRun(settings.operator);
 };
+
+function getActionDetails(actionType: string, actionInputs: any): string {
+  if (!actionInputs) return actionType;
+
+  switch (actionType) {
+    case 'click':
+      return `Click on ${actionInputs.selector || 'element'}`;
+    case 'type':
+      return `Type "${actionInputs.content || ''}" in ${actionInputs.selector || 'input field'}`;
+    case 'navigate':
+      return `Navigate to ${actionInputs.url || 'URL'}`;
+    case 'scroll':
+      return `Scroll ${actionInputs.direction || 'direction'}`;
+    case 'key_press':
+      return `Press key ${actionInputs.key || actionInputs.hotkey || 'key'}`;
+    default:
+      return `${actionType} action`;
+  }
+}

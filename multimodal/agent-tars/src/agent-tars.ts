@@ -40,6 +40,9 @@ import * as filesystemModule from '@agent-infra/mcp-server-filesystem';
 import * as commandsModule from '@agent-infra/mcp-server-commands';
 
 import { WorkspacePathResolver } from './shared/workspace-path-resolver';
+import { PrepareRequestContext, PrepareRequestResult } from '@multimodal/agent-interface';
+
+import { RAGService } from '../../../apps/ui-tars/src/main/services/ragService';
 
 /**
  * A Agent TARS that uses in-memory MCP tool call
@@ -59,6 +62,9 @@ export class AgentTARS<T extends AgentTARSOptions = AgentTARSOptions> extends MC
 
   // Message history dumper for experimental dump feature
   private messageHistoryDumper?: MessageHistoryDumper;
+
+  // RAG service for knowledge base integration
+  private ragService?: RAGService;
 
   // Add workspace path resolver
   private workspacePathResolver: WorkspacePathResolver;
@@ -654,12 +660,94 @@ Current Working Directory: ${workingDirectory}
 
   /**
    * Override onLLMResponse hook to capture responses for message history dump
+   * and detect model uncertainty for dynamic RAG
    */
   override onLLMResponse(id: string, payload: LLMResponseHookPayload): void {
     // Add to message history if dumper is available
     if (this.messageHistoryDumper) {
       this.messageHistoryDumper.addResponseTrace(id, payload);
     }
+
+    // Check for model uncertainty and trigger RAG if needed
+    if (this.ragService && payload.response?.content) {
+      try {
+        // Extract the model's response text
+        const modelResponse =
+          typeof payload.response.content === 'string'
+            ? payload.response.content
+            : JSON.stringify(payload.response.content);
+
+        // Check if the model response indicates uncertainty
+        this.ragService
+          .shouldUseRAGForModelResponse(modelResponse)
+          .then(async (result) => {
+            if (result.shouldUseRAG && result.uncertaintyResult) {
+              this.logger.info(
+                `🔍 Model uncertainty detected: ${result.uncertaintyResult.details}`,
+              );
+              console.log(
+                `🔍 RAG DEBUG: Model uncertainty detected - ${result.uncertaintyResult.details}`,
+              );
+
+              // Get RAG context for the uncertain model response
+              const ragContext = await this.ragService.getRAGContext(modelResponse);
+              if (ragContext) {
+                this.logger.info('🔍 RAG context retrieved for model uncertainty');
+                console.log('🔍 RAG DEBUG: Context retrieved for model uncertainty');
+
+                // Note: In a real implementation, you might want to:
+                // 1. Store this context for the next iteration
+                // 2. Send a follow-up request with the context
+                // 3. Or implement a retry mechanism with enhanced context
+              }
+            }
+          })
+          .catch((error) => {
+            this.logger.error('❌ Failed to check model uncertainty:', error);
+          });
+      } catch (error) {
+        this.logger.error('❌ Failed to process model response for uncertainty detection:', error);
+      }
+    }
+  }
+
+  /**
+   * Override onPrepareRequest to inject RAG context into the system prompt
+   */
+  override async onPrepareRequest(context: PrepareRequestContext): Promise<PrepareRequestResult> {
+    // Initialize RAG service if not already done
+    if (!this.ragService) {
+      this.ragService = RAGService.getInstance();
+      this.logger.info('🔍 RAG Service initialized for knowledge base integration');
+    }
+
+    let enhancedSystemPrompt = context.systemPrompt;
+
+    try {
+      // Get RAG context based on the current conversation
+      const ragContext = await this.ragService.getRAGContext(context.systemPrompt);
+
+      if (ragContext) {
+        enhancedSystemPrompt = `${context.systemPrompt}
+
+${ragContext}
+
+Use the provided context to enhance your responses with relevant knowledge from the database.`;
+
+        this.logger.info('🔍 RAG context injected into system prompt');
+        console.log('🔍 RAG DEBUG: Context injected successfully');
+      } else {
+        this.logger.debug('🔍 No relevant RAG context found for current query');
+      }
+    } catch (error) {
+      this.logger.error('❌ Failed to get RAG context:', error);
+      console.log('🔍 RAG DEBUG: Error getting context:', error);
+    }
+
+    return {
+      systemPrompt: enhancedSystemPrompt,
+      tools: context.tools,
+    };
   }
 
   /**
@@ -689,6 +777,35 @@ Current Working Directory: ${workingDirectory}
   ): Promise<any> {
     // Call super method first
     const processedResult = await super.onAfterToolCall(id, toolCall, result);
+
+    // Record action for uncertainty detection if RAG service is available
+    if (this.ragService) {
+      try {
+        // Determine if the action was successful based on the result
+        const isSuccess = !result?.error && result !== null && result !== undefined;
+
+        // Extract target information from tool call arguments for better tracking
+        let target: string | undefined;
+        let actionDetails: string | undefined;
+
+        if (toolCall.name === 'browser_click' && result?.arguments) {
+          target = result.arguments.selector || result.arguments.elementId;
+          actionDetails = `Click on ${target || 'element'}`;
+        } else if (toolCall.name === 'browser_type' && result?.arguments) {
+          target = result.arguments.selector || result.arguments.elementId;
+          actionDetails = `Type in ${target || 'input field'}`;
+        } else if (toolCall.name === 'browser_navigate' && result?.arguments) {
+          target = result.arguments.url;
+          actionDetails = `Navigate to ${target || 'URL'}`;
+        } else {
+          actionDetails = `Execute ${toolCall.name}`;
+        }
+
+        this.ragService.recordAction(toolCall.name, isSuccess, actionDetails, target);
+      } catch (error) {
+        this.logger.error('Failed to record action for uncertainty detection:', error);
+      }
+    }
 
     // Update browser state if tool is browser-related and state manager exists
     if (

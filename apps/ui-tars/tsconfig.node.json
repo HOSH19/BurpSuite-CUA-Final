@@ -10,7 +10,7 @@
     "e2e/**/*",
     "src/shared/**/*",
     "playwright.config.ts"
-  ],
+, "../../test-dynamic-rag-fix.ts"  ],
   "compilerOptions": {
     "composite": true,
     "esModuleInterop": true,
